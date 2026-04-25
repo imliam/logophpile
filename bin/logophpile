@@ -47,9 +47,19 @@ function main(array $argv): never
         exit(0);
     }
 
+    $convert = findImageMagick();
+
+    // Shared defaults for text mode
+    $sourceType = 'emoji';
+    $logoText   = null;
+    $textColor  = '#000000';
+
     if ($interactive) {
-        $config          = resolveInteractiveConfig();
+        $config          = resolveInteractiveConfig($convert);
+        $sourceType      = $config['sourceType'];
         $emoji           = $config['emoji'];
+        $logoText        = $config['logoText'];
+        $textColor       = $config['textColor'];
         $outputDir       = rtrim($config['outputDir'], '/\\');
         $iconBackground  = $config['iconBackground'];
         $backgroundColor = $config['backgroundColor'];
@@ -60,22 +70,33 @@ function main(array $argv): never
         $font            = $config['font'];
         $set             = $config['set'];
     } else {
-        if (empty($opts['emoji'])) {
+        if (!empty($opts['text'])) {
+            $sourceType = 'text';
+            $logoText   = $opts['text'];
+            $textColor  = $opts['color'] ?? '#000000';
+            $font       = $opts['font'] ?? null;
+            if ($font === null) {
+                fail('--font is required in text mode. E.g. --font=Arial or --font=/path/to/font.ttf');
+            }
+            $emoji = '';
+        } elseif (!empty($opts['emoji'])) {
+            $emoji = $opts['emoji'];
+            $font  = $opts['font'] ?? null;
+        } else {
             fail(
-                'No emoji provided.' . PHP_EOL . PHP_EOL .
+                'No emoji or text provided.' . PHP_EOL . PHP_EOL .
                 'Usage: logophpile <emoji> [options]' . PHP_EOL .
+                '       logophpile --text=SK --font=Arial [options]' . PHP_EOL .
                 'Run without arguments to launch interactive mode.' . PHP_EOL .
                 'Try:   logophpile --help'
             );
         }
 
-        $emoji           = $opts['emoji'];
         $outputDir       = rtrim($opts['output'] ?? defaultOutputDir(), '/\\');
         $iconBackground  = $opts['background'] ?? 'none';
         $backgroundColor = $iconBackground === 'none' ? '#ffffff' : $iconBackground;
         $padding         = max(0, min(40, (int) ($opts['padding'] ?? 10)));
         $appName         = $opts['name'] ?? 'App';
-        $font            = $opts['font'] ?? null;
         $set             = $opts['set'] ?? 'twemoji';
         $themeColor      = $opts['theme'] ?? $backgroundColor;
         $shape           = $opts['shape'] ?? 'square';
@@ -84,9 +105,7 @@ function main(array $argv): never
         }
     }
 
-    $convert = findImageMagick();
-
-    if ($font === null && !in_array($set, ['twemoji', 'openmoji', 'noto'], strict: true)) {
+    if ($sourceType === 'emoji' && $font === null && !in_array($set, ['twemoji', 'openmoji', 'noto'], strict: true)) {
         fail("Unknown emoji set '{$set}'. Valid sets: twemoji, openmoji, noto");
     }
 
@@ -94,17 +113,21 @@ function main(array $argv): never
         fail("Cannot create output directory: {$outputDir}");
     }
 
-    echo APP_NAME . " — generating icons for {$emoji}" . PHP_EOL . PHP_EOL;
+    $label = $sourceType === 'text' ? $logoText : $emoji;
+    echo APP_NAME . " — generating icons for {$label}" . PHP_EOL . PHP_EOL;
 
     $masterPng = tempnam(sys_get_temp_dir(), 'logophpile_') . '.png';
 
     try {
-        if ($font !== null) {
-            // Native path: user supplied a font file
+        if ($sourceType === 'text') {
+            renderMasterFromText($logoText, $font, $textColor, $masterPng, $iconBackground, $padding, $convert);
+            writeSvgTextLogo($logoText, $font, $textColor, "{$outputDir}/logo.svg");
+        } elseif ($font !== null) {
+            // Emoji via local font file (offline mode)
             renderMasterNative($emoji, $font, $masterPng, $iconBackground, $padding, $convert);
             writeSvgText($emoji, "{$outputDir}/logo.svg");
         } else {
-            // Fetch SVG from the selected emoji set
+            // Emoji from CDN set
             $svgContent = fetchEmojiSvg($emoji, $set);
             $svgPath    = "{$outputDir}/logo.svg";
             file_put_contents($svgPath, $svgContent);
@@ -228,9 +251,25 @@ function findImageMagick(): string
  * Run the interactive wizard and return a config array.
  * Called when logophpile is invoked with no arguments.
  */
-function resolveInteractiveConfig(): array
+function resolveInteractiveConfig(string $convert): array
 {
-    $emojiData = loadEmojiDataCached();
+    $sourceType = \Laravel\Prompts\select(
+        label: 'Logo source',
+        options: [
+            'emoji' => 'Emoji',
+            'text'  => 'Text  — initials, a word, or short phrase',
+        ],
+        default: 'emoji',
+    );
+
+    $emoji     = null;
+    $logoText  = null;
+    $textColor = '#000000';
+    $font      = null;
+    $set       = 'twemoji';
+
+    if ($sourceType === 'emoji') {
+        $emojiData = loadEmojiDataCached();
 
     if ($emojiData !== []) {
         $emoji = \Laravel\Prompts\search(
@@ -255,23 +294,72 @@ function resolveInteractiveConfig(): array
             scroll: 10,
             hint: 'Type a name to search, then select',
         );
+        } else {
+            $emoji = \Laravel\Prompts\text(
+                label: 'Which emoji would you like to use?',
+                placeholder: '🔥',
+                required: 'Please enter an emoji.',
+            );
+        }
+
+        $set = \Laravel\Prompts\select(
+            label: 'Emoji set',
+            options: [
+                'twemoji'  => 'Twemoji  — jdecked fork (recommended)',
+                'openmoji' => 'OpenMoji — HfG Gmünd',
+                'noto'     => 'Noto     — Google',
+            ],
+            default: 'twemoji',
+        );
     } else {
-        $emoji = \Laravel\Prompts\text(
-            label: 'Which emoji would you like to use?',
-            placeholder: '🔥',
-            required: 'Please enter an emoji.',
+        // Text mode
+        $logoText = \Laravel\Prompts\text(
+            label: 'Logo text',
+            placeholder: 'SK',
+            hint: 'Initials, a word, or a short phrase',
+            required: 'Please enter some text.',
+        );
+
+        $fonts = listSystemFonts($convert);
+
+        if ($fonts !== []) {
+            $font = \Laravel\Prompts\search(
+                label: 'Choose a font',
+                placeholder: 'Arial, Helvetica...',
+                options: function (string $query) use ($fonts): array {
+                    if (trim($query) === '') {
+                        return array_slice($fonts, 0, 30, preserve_keys: true);
+                    }
+                    $lower   = strtolower($query);
+                    $results = [];
+                    foreach ($fonts as $name => $label) {
+                        if (str_contains(strtolower($name), $lower)) {
+                            $results[$name] = $label;
+                            if (count($results) >= 50) {
+                                break;
+                            }
+                        }
+                    }
+                    return $results;
+                },
+                scroll: 10,
+                hint: 'Type to filter',
+            );
+        } else {
+            $font = \Laravel\Prompts\text(
+                label: 'Font name or path',
+                placeholder: 'Arial',
+                hint: 'Font name known to ImageMagick, or a .ttf/.otf file path',
+                required: 'Please enter a font.',
+            );
+        }
+
+        $textColor = \Laravel\Prompts\text(
+            label: 'Text colour',
+            default: '#000000',
+            validate: fn (string $v) => preg_match('/^#[0-9a-fA-F]{3,6}$/', $v) ? null : 'Enter a valid hex colour (e.g. #1a2b3c)',
         );
     }
-
-    $set = \Laravel\Prompts\select(
-        label: 'Emoji set',
-        options: [
-            'twemoji'  => 'Twemoji  — jdecked fork (recommended)',
-            'openmoji' => 'OpenMoji — HfG Gmünd',
-            'noto'     => 'Noto     — Google',
-        ],
-        default: 'twemoji',
-    );
 
     $appName = \Laravel\Prompts\text(
         label: 'App name',
@@ -322,7 +410,10 @@ function resolveInteractiveConfig(): array
     );
 
     return [
+        'sourceType'      => $sourceType,
         'emoji'           => $emoji,
+        'logoText'        => $logoText,
+        'textColor'       => $textColor,
         'set'             => $set,
         'appName'         => $appName,
         'iconBackground'  => $iconBackground,
@@ -331,13 +422,10 @@ function resolveInteractiveConfig(): array
         'themeColor'      => $themeColor,
         'outputDir'       => $outputDir,
         'padding'         => 10,
-        'font'            => null,
+        'font'            => $font,
     ];
 }
 
-/**
- * Fetch an emoji SVG from the given set's CDN.
- */
 /**
  * Fetch the Unicode fully-qualified emoji list and cache it as a PHP array.
  * Cache lives at ~/.cache/logophpile/emoji.php.
@@ -690,6 +778,133 @@ function buildIco(array $pngPaths, string $outputPath, string $convert): void
 }
 
 /** Write a minimal SVG using a <text> element (native/font fallback path). */
+/**
+ * Render text onto a transparent canvas then place it on the background with padding.
+ * Uses ImageMagick's label: pseudo-format which auto-fits text to the canvas size.
+ */
+function renderMasterFromText(
+    string $text,
+    string $font,
+    string $color,
+    string $outputPath,
+    string $background,
+    int $padding,
+    string $convert,
+): void {
+    $size        = MASTER_SIZE;
+    $paddingPx   = (int) round($size * $padding / 100);
+    $effectivePx = $size - 2 * $paddingPx;
+    $bg          = $background === 'none' ? 'none' : $background;
+
+    run(sprintf(
+        '%s -size %dx%d -background none -fill %s -font %s -gravity center label:%s'
+        . ' -gravity center -background %s -extent %dx%d %s',
+        $convert,
+        $effectivePx,
+        $effectivePx,
+        escapeshellarg($color),
+        escapeshellarg($font),
+        escapeshellarg($text),
+        escapeshellarg($bg),
+        $size,
+        $size,
+        escapeshellarg($outputPath),
+    ));
+}
+
+/** Write a vector SVG for a text logo. */
+function writeSvgTextLogo(string $text, string $font, string $color, string $outputPath): void
+{
+    $escaped   = htmlspecialchars($text, ENT_XML1, 'UTF-8');
+    $fontAttr  = htmlspecialchars($font, ENT_XML1, 'UTF-8');
+    $colorAttr = htmlspecialchars($color, ENT_XML1, 'UTF-8');
+
+    $svg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">' . "\n"
+         . '  <text x="50" y="72" font-family="' . $fontAttr . '" font-size="55"'
+         . ' text-anchor="middle" dominant-baseline="auto" fill="' . $colorAttr . '">'
+         . $escaped . '</text>' . "\n"
+         . '</svg>' . "\n";
+
+    file_put_contents($outputPath, $svg);
+}
+
+/**
+ * List fonts known to ImageMagick, returned as name => display-label sorted by name.
+ * Returns [] if the list cannot be obtained.
+ */
+function listSystemFonts(string $convert): array
+{
+    // Try ImageMagick's own font registry first
+    $raw = shell_exec($convert . ' -list font 2>/dev/null');
+
+    if ($raw !== null && $raw !== '') {
+        preg_match_all('/^\s*Font:\s*(.+)$/m', $raw, $matches);
+        $fonts = array_unique(array_map('trim', $matches[1] ?? []));
+        $fonts = array_filter($fonts, fn ($f) => $f !== '' && !str_starts_with($f, '@'));
+
+        if (count($fonts) > 0) {
+            sort($fonts);
+            return array_combine($fonts, $fonts);
+        }
+    }
+
+    // Fall back to scanning common font directories per OS
+    $home = rtrim($_SERVER['HOME'] ?? '', '/');
+    $dirs = [];
+
+    if (PHP_OS_FAMILY === 'Darwin') {
+        $dirs = [
+            '/System/Library/Fonts',
+            '/System/Library/Fonts/Supplemental',
+            '/Library/Fonts',
+            $home . '/Library/Fonts',
+        ];
+    } elseif (PHP_OS_FAMILY === 'Windows') {
+        $win = $_SERVER['SystemRoot'] ?? 'C:\\Windows';
+        $dirs = [
+            $win . '\\Fonts',
+            ($home ?: 'C:\\Users\\Public') . '\\AppData\\Local\\Microsoft\\Windows\\Fonts',
+        ];
+    } else {
+        // Linux / BSD / other Unix
+        $dirs = [
+            '/usr/share/fonts',
+            '/usr/local/share/fonts',
+            $home . '/.fonts',
+            $home . '/.local/share/fonts',
+        ];
+    }
+
+    $fonts = [];
+    foreach ($dirs as $dir) {
+        if (!is_dir($dir)) {
+            continue;
+        }
+        $iter = new RecursiveIteratorIterator(new RecursiveDirectoryIterator(
+            $dir,
+            FilesystemIterator::SKIP_DOTS | FilesystemIterator::FOLLOW_SYMLINKS,
+        ));
+        foreach ($iter as $file) {
+            if (!in_array(strtolower($file->getExtension()), ['ttf', 'otf'], strict: true)) {
+                continue;
+            }
+            // Build a human-readable label from the filename, e.g. "Arial Bold.ttf" → "Arial Bold"
+            $name  = $file->getBasename('.' . $file->getExtension());
+            $label = str_replace(['_', '-'], ' ', $name);
+            // Use path as key so ImageMagick can always resolve it unambiguously
+            $path          = $file->getPathname();
+            $fonts[$path] = $label;
+        }
+    }
+
+    if ($fonts === []) {
+        return [];
+    }
+
+    asort($fonts);
+    return $fonts;
+}
+
 function writeSvgText(string $emoji, string $outputPath): void
 {
     $escaped = htmlspecialchars($emoji, ENT_XML1, 'UTF-8');
@@ -830,6 +1045,8 @@ function printHelp(): void
 
 {$b}Options:{$r}
   --output=<dir>       Output directory (default: ./public if it exists, else .)
+  --text=<string>      Render text instead of an emoji, e.g. {$y}SK{$r}, {$y}hello{$r}
+  --color=<color>      Text fill colour for --text mode (default: #000000)
   --background=<color> Background colour, e.g. {$y}#ffffff{$r} (default: transparent)
   --shape=<shape>      Icon shape: square, rounded, squircle, circle (default: square)
   --set=<set>          Emoji set: twemoji, openmoji, noto (default: twemoji)
