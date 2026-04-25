@@ -425,18 +425,34 @@ function renderMasterFromSvg(
     $effectivePx = $size - 2 * $paddingPx;
     $bg          = $background === 'none' ? 'none' : $background;
 
-    run(sprintf(
-        '%s -background %s %s -resize %dx%d -gravity center -background %s -extent %dx%d %s',
-        $convert,
-        escapeshellarg($bg),
-        escapeshellarg($svgPath),
-        $effectivePx,
-        $effectivePx,
-        escapeshellarg($bg),
-        $size,
-        $size,
-        escapeshellarg($outputPath),
-    ));
+    // SVG files often have a small natural viewport (e.g. Twemoji is 36×36 px).
+    // Without intervention ImageMagick rasterizes at that tiny size then upscales,
+    // causing blur. Fix: rewrite the SVG with explicit dimensions at 4× master size
+    // so IM renders a high-res raster and we downscale to the target — always sharp.
+    $oversizePx = $size * 4;
+    $svgContent = file_get_contents($svgPath);
+    $svgContent = preg_replace('/(<svg\b[^>]*?)\s+width="[^"]*"/i', '$1', $svgContent, 1);
+    $svgContent = preg_replace('/(<svg\b[^>]*?)\s+height="[^"]*"/i', '$1', $svgContent, 1);
+    $svgContent = preg_replace('/(<svg\b)/i', '<svg width="' . $oversizePx . '" height="' . $oversizePx . '"', $svgContent, 1);
+    $tmpSvg     = tempnam(sys_get_temp_dir(), 'logophpile_hi_') . '.svg';
+    file_put_contents($tmpSvg, $svgContent);
+
+    try {
+        run(sprintf(
+            '%s -background %s %s -resize %dx%d -gravity center -background %s -extent %dx%d %s',
+            $convert,
+            escapeshellarg($bg),
+            escapeshellarg($tmpSvg),
+            $effectivePx,
+            $effectivePx,
+            escapeshellarg($bg),
+            $size,
+            $size,
+            escapeshellarg($outputPath),
+        ));
+    } finally {
+        @unlink($tmpSvg);
+    }
 }
 
 /**
