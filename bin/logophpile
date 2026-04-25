@@ -1,0 +1,774 @@
+#!/usr/bin/env php
+<?php
+
+declare(strict_types=1);
+
+// Load Composer autoloader (enables laravel/prompts interactive features)
+foreach ([__DIR__ . '/../vendor/autoload.php', __DIR__ . '/../../../autoload.php'] as $_autoloader) {
+    if (file_exists($_autoloader)) {
+        require $_autoloader;
+        break;
+    }
+}
+unset($_autoloader);
+
+const APP_NAME    = 'Logophpile';
+const APP_VERSION = '1.0.0';
+const MASTER_SIZE = 512;
+
+main($argv);
+
+// ---------------------------------------------------------------------------
+// Entry point
+// ---------------------------------------------------------------------------
+
+function main(array $argv): never
+{
+    $interactive = count($argv) === 1; // no arguments — launch interactive wizard
+    $opts = parseArgs($argv);
+
+    if (isset($opts['help'])) {
+        printHelp();
+        exit(0);
+    }
+
+    if (isset($opts['version'])) {
+        echo APP_NAME . ' ' . APP_VERSION . PHP_EOL;
+        exit(0);
+    }
+
+    // --markup without an emoji: print raw HTML to stdout (pipeable)
+    if (isset($opts['markup']) && empty($opts['emoji'])) {
+        $backgroundColor = $opts['background'] ?? '#ffffff';
+        $themeColor      = $opts['theme'] ?? $backgroundColor;
+        foreach (headMarkupLines($backgroundColor, $themeColor) as $line) {
+            echo $line . PHP_EOL;
+        }
+        exit(0);
+    }
+
+    if ($interactive) {
+        $config          = resolveInteractiveConfig();
+        $emoji           = $config['emoji'];
+        $outputDir       = rtrim($config['outputDir'], '/\\');
+        $iconBackground  = $config['iconBackground'];
+        $backgroundColor = $config['backgroundColor'];
+        $themeColor      = $config['themeColor'];
+        $shape           = $config['shape'];
+        $padding         = $config['padding'];
+        $appName         = $config['appName'];
+        $font            = $config['font'];
+        $set             = $config['set'];
+    } else {
+        if (empty($opts['emoji'])) {
+            fail(
+                'No emoji provided.' . PHP_EOL . PHP_EOL .
+                'Usage: logophpile <emoji> [options]' . PHP_EOL .
+                'Run without arguments to launch interactive mode.' . PHP_EOL .
+                'Try:   logophpile --help'
+            );
+        }
+
+        $emoji           = $opts['emoji'];
+        $outputDir       = rtrim($opts['output'] ?? defaultOutputDir(), '/\\');
+        $iconBackground  = $opts['background'] ?? 'none';
+        $backgroundColor = $iconBackground === 'none' ? '#ffffff' : $iconBackground;
+        $padding         = max(0, min(40, (int) ($opts['padding'] ?? 10)));
+        $appName         = $opts['name'] ?? 'App';
+        $font            = $opts['font'] ?? null;
+        $set             = $opts['set'] ?? 'twemoji';
+        $themeColor      = $opts['theme'] ?? $backgroundColor;
+        $shape           = $opts['shape'] ?? 'square';
+        if (!in_array($shape, ['square', 'rounded', 'squircle', 'circle'], strict: true)) {
+            fail("Unknown shape '{$shape}'. Valid shapes: square, rounded, squircle, circle");
+        }
+    }
+
+    $convert = findImageMagick();
+
+    if ($font === null && !in_array($set, ['twemoji', 'openmoji', 'noto'], strict: true)) {
+        fail("Unknown emoji set '{$set}'. Valid sets: twemoji, openmoji, noto");
+    }
+
+    if (!is_dir($outputDir) && !mkdir($outputDir, 0755, true)) {
+        fail("Cannot create output directory: {$outputDir}");
+    }
+
+    echo APP_NAME . " — generating icons for {$emoji}" . PHP_EOL . PHP_EOL;
+
+    $masterPng = tempnam(sys_get_temp_dir(), 'logophpile_') . '.png';
+
+    try {
+        if ($font !== null) {
+            // Native path: user supplied a font file
+            renderMasterNative($emoji, $font, $masterPng, $iconBackground, $padding, $convert);
+            writeSvgText($emoji, "{$outputDir}/logo.svg");
+        } else {
+            // Fetch SVG from the selected emoji set
+            $svgContent = fetchEmojiSvg($emoji, $set);
+            $svgPath    = "{$outputDir}/logo.svg";
+            file_put_contents($svgPath, $svgContent);
+            renderMasterFromSvg($svgPath, $masterPng, $iconBackground, $padding, $convert);
+        }
+        ok('logo.svg');
+
+        applyShapeMask($masterPng, $shape, $convert);
+
+        foreach (rasterTargets() as $filename => $size) {
+            resizeFrom($masterPng, "{$outputDir}/{$filename}", $size, $convert);
+            ok($filename);
+        }
+
+        // favicon.ico embeds 16 + 32 + 48 px
+        $tmp48 = tempnam(sys_get_temp_dir(), 'logophpile_') . '.png';
+        resizeFrom($masterPng, $tmp48, 48, $convert);
+        buildIco(
+            ["{$outputDir}/favicon-16x16.png", "{$outputDir}/favicon-32x32.png", $tmp48],
+            "{$outputDir}/favicon.ico",
+            $convert,
+        );
+        @unlink($tmp48);
+        ok('favicon.ico');
+
+        writeManifest("{$outputDir}/site.webmanifest", $appName, $backgroundColor, $themeColor);
+        ok('site.webmanifest');
+
+        writeBrowserConfig("{$outputDir}/browserconfig.xml", $backgroundColor);
+        ok('browserconfig.xml');
+
+    } finally {
+        @unlink($masterPng);
+    }
+
+    echo PHP_EOL . 'Done! Files written to: ' . (realpath($outputDir) ?: $outputDir) . PHP_EOL;
+
+    printHeadMarkup($backgroundColor, $themeColor);
+
+    exit(0);
+}
+
+// ---------------------------------------------------------------------------
+// Argument parsing
+// ---------------------------------------------------------------------------
+
+/** Returns ./public if it exists in the cwd, otherwise the current directory. */
+function defaultOutputDir(): string
+{
+    return is_dir(getcwd() . '/public') ? './public' : '.';
+}
+
+function parseArgs(array $argv): array
+{
+    $opts       = [];
+    $positional = [];
+
+    array_shift($argv); // strip script name
+
+    for ($i = 0, $len = count($argv); $i < $len; $i++) {
+        $arg = $argv[$i];
+
+        if (str_starts_with($arg, '--')) {
+            $arg = substr($arg, 2);
+            if (str_contains($arg, '=')) {
+                [$key, $value] = explode('=', $arg, 2);
+                $opts[$key] = $value;
+            } else {
+                $opts[$arg] = true;
+            }
+        } elseif (str_starts_with($arg, '-') && strlen($arg) === 2) {
+            $key        = substr($arg, 1);
+            $opts[$key] = $argv[++$i] ?? true;
+        } else {
+            $positional[] = $arg;
+        }
+    }
+
+    if ($positional !== []) {
+        $opts['emoji'] = $positional[0];
+    }
+
+    return $opts;
+}
+
+// ---------------------------------------------------------------------------
+// Dependency detection
+// ---------------------------------------------------------------------------
+
+function findImageMagick(): string
+{
+    foreach (['magick', 'convert'] as $binary) {
+        $path = trim((string) shell_exec("which {$binary} 2>/dev/null"));
+        if ($path === '') {
+            continue;
+        }
+        $version = (string) shell_exec("{$binary} --version 2>/dev/null");
+        if (str_contains($version, 'ImageMagick')) {
+            return $binary;
+        }
+    }
+
+    $instructions = match (PHP_OS_FAMILY) {
+        'Darwin' => 'brew install imagemagick',
+        'Linux'  => "sudo apt install imagemagick\n    # or: sudo dnf install imagemagick",
+        default  => 'https://imagemagick.org/script/download.php',
+    };
+
+    fail(
+        "ImageMagick is not installed." . PHP_EOL . PHP_EOL .
+        "Install it with:" . PHP_EOL . PHP_EOL .
+        "    {$instructions}" . PHP_EOL
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Emoji set fetching
+// ---------------------------------------------------------------------------
+
+/**
+ * Run the interactive wizard and return a config array.
+ * Called when logophpile is invoked with no arguments.
+ */
+function resolveInteractiveConfig(): array
+{
+    $emoji = \Laravel\Prompts\text(
+        label: 'Which emoji would you like to use?',
+        required: 'Please enter an emoji.',
+    );
+
+    $set = \Laravel\Prompts\select(
+        label: 'Emoji set',
+        options: [
+            'twemoji'  => 'Twemoji  — jdecked fork (recommended)',
+            'openmoji' => 'OpenMoji — HfG Gmünd',
+            'noto'     => 'Noto     — Google',
+        ],
+        default: 'twemoji',
+    );
+
+    $appName = \Laravel\Prompts\text(
+        label: 'App name',
+        default: 'App',
+        placeholder: 'My App',
+    );
+
+    $transparent = \Laravel\Prompts\confirm(
+        label: 'Transparent background in icon?',
+        default: true,
+    );
+
+    $backgroundColor = \Laravel\Prompts\text(
+        label: 'Background colour',
+        default: '#ffffff',
+        hint: $transparent ? 'Transparent in the icon, but used for the tile and manifest' : 'Used for the icon background, tile, and manifest',
+        validate: fn (string $v) => preg_match('/^#[0-9a-fA-F]{3,6}$/', $v) ? null : 'Enter a valid hex colour (e.g. #1a2b3c)',
+    );
+
+    $shape = 'square';
+    if (!$transparent) {
+        $shape = \Laravel\Prompts\select(
+            label: 'Icon shape',
+            options: [
+                'square'   => 'Square',
+                'rounded'  => 'Rounded corners',
+                'squircle' => 'Squircle (superellipse, iOS-style)',
+                'circle'   => 'Circle',
+            ],
+            default: 'square',
+        );
+    }
+
+    $iconBackground = $transparent ? 'none' : $backgroundColor;
+
+    $themeColor = \Laravel\Prompts\text(
+        label: 'Brand / theme colour',
+        default: '#ffffff',
+        hint: 'Used for the webmanifest theme_color and meta theme-color',
+        validate: fn (string $v) => preg_match('/^#[0-9a-fA-F]{3,6}$/', $v) ? null : 'Enter a valid hex colour (e.g. #1a2b3c)',
+    );
+
+    $iconBackground = $transparent ? 'none' : $backgroundColor;
+
+    $outputDir = \Laravel\Prompts\text(
+        label: 'Output directory',
+        default: defaultOutputDir(),
+    );
+
+    return [
+        'emoji'           => $emoji,
+        'set'             => $set,
+        'appName'         => $appName,
+        'iconBackground'  => $iconBackground,
+        'backgroundColor' => $backgroundColor,
+        'shape'           => $shape,
+        'themeColor'      => $themeColor,
+        'outputDir'       => $outputDir,
+        'padding'         => 10,
+        'font'            => null,
+    ];
+}
+
+/**
+ * Fetch an emoji SVG from the given set's CDN.
+ */
+function fetchEmojiSvg(string $emoji, string $set): string
+{
+    $url = emojiSetUrl($emoji, $set);
+
+    $ctx = stream_context_create([
+        'http' => [
+            'timeout'         => 10,
+            'follow_location' => true,
+            'user_agent'      => 'Logophpile/' . APP_VERSION,
+        ],
+    ]);
+
+    $svg = @file_get_contents($url, false, $ctx);
+
+    if ($svg === false || !str_contains($svg, '<svg')) {
+        fail(
+            "Could not fetch {$set} SVG for '{$emoji}'." . PHP_EOL . PHP_EOL .
+            "Tried: {$url}" . PHP_EOL . PHP_EOL .
+            "Possible causes:" . PHP_EOL .
+            "  - No internet connection" . PHP_EOL .
+            "  - Emoji not in the {$set} set (try --set=twemoji or a different emoji)" . PHP_EOL . PHP_EOL .
+            "To use a local font instead (offline):" . PHP_EOL .
+            "    logophpile {$emoji} --font=/path/to/NotoColorEmoji.ttf" . PHP_EOL
+        );
+    }
+
+    return $svg;
+}
+
+/**
+ * Build the CDN URL for the given emoji and set.
+ *
+ * Twemoji:  lowercase hex, '-' joined  (e.g. 1f98a.svg)
+ * OpenMoji: uppercase hex, '-' joined  (e.g. 1F98A.svg)
+ * Noto:     lowercase hex, '_' joined, 'emoji_u' prefix (e.g. emoji_u1f98a.svg)
+ */
+function emojiSetUrl(string $emoji, string $set): string
+{
+    $lower = emojiCodepoints($emoji, uppercase: false);
+    $upper = emojiCodepoints($emoji, uppercase: true);
+
+    return match ($set) {
+        'twemoji'  => 'https://cdn.jsdelivr.net/gh/jdecked/twemoji@latest/assets/svg/'
+            . implode('-', $lower) . '.svg',
+        'openmoji' => 'https://cdn.jsdelivr.net/gh/hfg-gmuend/openmoji@latest/color/svg/'
+            . implode('-', $upper) . '.svg',
+        'noto'     => 'https://cdn.jsdelivr.net/gh/googlefonts/noto-emoji@main/svg/emoji_u'
+            . implode('_', $lower) . '.svg',
+        default    => fail("Unknown emoji set '{$set}'. Valid sets: twemoji, openmoji, noto"),
+    };
+}
+
+/**
+ * Decode an emoji string into hex codepoint strings, stripping U+FE0F variation selectors.
+ * ZWJ (U+200D) is preserved as some sets use it in filenames.
+ *
+ * @return list<string>
+ */
+function emojiCodepoints(string $emoji, bool $uppercase = false): array
+{
+    $codepoints = [];
+    $i          = 0;
+    $len        = strlen($emoji);
+
+    while ($i < $len) {
+        $byte = ord($emoji[$i]);
+
+        if ($byte < 0x80) {
+            $cp = $byte;
+            $i++;
+        } elseif ($byte < 0xE0) {
+            $cp = (($byte & 0x1F) << 6) | (ord($emoji[$i + 1]) & 0x3F);
+            $i += 2;
+        } elseif ($byte < 0xF0) {
+            $cp = (($byte & 0x0F) << 12)
+                | ((ord($emoji[$i + 1]) & 0x3F) << 6)
+                | (ord($emoji[$i + 2]) & 0x3F);
+            $i += 3;
+        } else {
+            $cp = (($byte & 0x07) << 18)
+                | ((ord($emoji[$i + 1]) & 0x3F) << 12)
+                | ((ord($emoji[$i + 2]) & 0x3F) << 6)
+                | (ord($emoji[$i + 3]) & 0x3F);
+            $i += 4;
+        }
+
+        // Strip variation selector U+FE0F from filenames
+        if ($cp !== 0xFE0F) {
+            $hex = dechex($cp);
+            $codepoints[] = $uppercase ? strtoupper($hex) : $hex;
+        }
+    }
+
+    return $codepoints;
+}
+
+// ---------------------------------------------------------------------------
+// Image generation
+// ---------------------------------------------------------------------------
+
+/**
+ * Rasterize a Twemoji SVG to a MASTER_SIZE x MASTER_SIZE PNG with padding applied.
+ */
+function renderMasterFromSvg(
+    string $svgPath,
+    string $outputPath,
+    string $background,
+    int $padding,
+    string $convert,
+): void {
+    $size        = MASTER_SIZE;
+    $paddingPx   = (int) round($size * $padding / 100);
+    $effectivePx = $size - 2 * $paddingPx;
+    $bg          = $background === 'none' ? 'none' : $background;
+
+    run(sprintf(
+        '%s -background %s %s -resize %dx%d -gravity center -background %s -extent %dx%d %s',
+        $convert,
+        escapeshellarg($bg),
+        escapeshellarg($svgPath),
+        $effectivePx,
+        $effectivePx,
+        escapeshellarg($bg),
+        $size,
+        $size,
+        escapeshellarg($outputPath),
+    ));
+}
+
+/**
+ * Render an emoji using a local font file (--font flag / offline mode).
+ */
+function renderMasterNative(
+    string $emoji,
+    string $font,
+    string $outputPath,
+    string $background,
+    int $padding,
+    string $convert,
+): void {
+    $size        = MASTER_SIZE;
+    $paddingPx   = (int) round($size * $padding / 100);
+    $effectivePx = $size - 2 * $paddingPx;
+
+    $tmp = tempnam(sys_get_temp_dir(), 'logophpile_') . '.png';
+
+    try {
+        run(sprintf(
+            '%s -background none -font %s -pointsize %d label:%s %s',
+            $convert,
+            escapeshellarg($font),
+            $effectivePx,
+            escapeshellarg($emoji),
+            escapeshellarg($tmp),
+        ));
+
+        $bg = $background === 'none' ? 'none' : $background;
+        run(sprintf(
+            '%s %s -resize %dx%d -gravity center -background %s -extent %dx%d %s',
+            $convert,
+            escapeshellarg($tmp),
+            $effectivePx,
+            $effectivePx,
+            escapeshellarg($bg),
+            $size,
+            $size,
+            escapeshellarg($outputPath),
+        ));
+    } finally {
+        @unlink($tmp);
+    }
+}
+
+/**
+ * Clip the master PNG to a shape by compositing a grayscale mask as its alpha channel.
+ * 'rounded' uses Apple-style corner radius (~22.5% of side length).
+ */
+function applyShapeMask(string $masterPng, string $shape, string $convert): void
+{
+    if ($shape === 'square') {
+        return;
+    }
+
+    $size   = MASTER_SIZE;
+    $center = (int) ($size / 2);
+    $radius = (int) round($size * 0.225); // ~115 px on 512 px canvas
+
+    // Write a white-shape-on-transparent mask PNG, then use DstIn compositing
+    // to clip the master PNG's alpha to the shape. DstIn: result_alpha = dst_alpha * src_alpha.
+    $maskPng = tempnam(sys_get_temp_dir(), 'logophpile_mask_') . '.png';
+
+    try {
+        if ($shape === 'squircle') {
+            // Superellipse (n=5, iOS-style) — compute points in PHP, render via SVG
+            $svgMask = tempnam(sys_get_temp_dir(), 'logophpile_mask_') . '.svg';
+            file_put_contents($svgMask, squircleSvgMask($size));
+            try {
+                run(sprintf('%s -background none %s %s', $convert, escapeshellarg($svgMask), escapeshellarg($maskPng)));
+            } finally {
+                @unlink($svgMask);
+            }
+        } else {
+            $draw = match ($shape) {
+                'circle'  => sprintf('circle %d,%d %d,0', $center, $center, $center),
+                'rounded' => sprintf('roundrectangle 0,0 %d,%d %d,%d', $size - 1, $size - 1, $radius, $radius),
+            };
+
+            run(sprintf(
+                '%s -size %dx%d xc:none -fill white -draw %s %s',
+                $convert,
+                $size,
+                $size,
+                escapeshellarg($draw),
+                escapeshellarg($maskPng),
+            ));
+        }
+
+        run(sprintf(
+            '%s %s -alpha set %s -compose DstIn -composite %s',
+            $convert,
+            escapeshellarg($masterPng),
+            escapeshellarg($maskPng),
+            escapeshellarg($masterPng),
+        ));
+    } finally {
+        @unlink($maskPng);
+    }
+}
+
+/**
+ * Generate a white superellipse (n=5) on a transparent SVG canvas for use as a shape mask.
+ * n=5 matches the iOS app icon squircle aesthetic closely.
+ */
+function squircleSvgMask(int $size, float $n = 5.0): string
+{
+    $r      = $size / 2;
+    $steps  = 256;
+    $points = [];
+
+    for ($i = 0; $i < $steps; $i++) {
+        $t      = 2 * M_PI * $i / $steps;
+        $cos    = cos($t);
+        $sin    = sin($t);
+        $x      = $r + $r * ($cos >= 0 ? 1 : -1) * pow(abs($cos), 2 / $n);
+        $y      = $r + $r * ($sin >= 0 ? 1 : -1) * pow(abs($sin), 2 / $n);
+        $points[] = round($x, 3) . ',' . round($y, 3);
+    }
+
+    $path = 'M ' . $points[0] . ' L ' . implode(' L ', array_slice($points, 1)) . ' Z';
+
+    return sprintf(
+        '<svg xmlns="http://www.w3.org/2000/svg" width="%d" height="%d">'
+        . '<path d="%s" fill="white"/>'
+        . '</svg>',
+        $size,
+        $size,
+        $path,
+    );
+}
+
+/** Resize a PNG from source to an exact square, centering on a transparent canvas. */
+function resizeFrom(string $src, string $dest, int $size, string $convert): void
+{
+    run(sprintf(
+        '%s %s -resize %dx%d -gravity center -background none -extent %dx%d %s',
+        $convert,
+        escapeshellarg($src),
+        $size,
+        $size,
+        $size,
+        $size,
+        escapeshellarg($dest),
+    ));
+}
+
+/** Combine multiple PNGs into a single multi-resolution .ico file. */
+function buildIco(array $pngPaths, string $outputPath, string $convert): void
+{
+    $inputs = implode(' ', array_map('escapeshellarg', $pngPaths));
+    run(sprintf('%s %s %s', $convert, $inputs, escapeshellarg($outputPath)));
+}
+
+/** Write a minimal SVG using a <text> element (native/font fallback path). */
+function writeSvgText(string $emoji, string $outputPath): void
+{
+    $escaped = htmlspecialchars($emoji, ENT_XML1, 'UTF-8');
+    $svg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">' . "\n"
+         . '  <text y=".9em" font-size="90">' . $escaped . '</text>' . "\n"
+         . '</svg>' . "\n";
+
+    file_put_contents($outputPath, $svg);
+}
+
+/** Write a site.webmanifest referencing the Android Chrome icons. */
+function writeManifest(string $outputPath, string $name, string $backgroundColor, string $themeColor): void
+{
+    $manifest = [
+        'name'             => $name,
+        'short_name'       => $name,
+        'icons'            => [
+            ['src' => '/android-chrome-192x192.png', 'sizes' => '192x192', 'type' => 'image/png'],
+            ['src' => '/android-chrome-512x512.png', 'sizes' => '512x512', 'type' => 'image/png'],
+        ],
+        'theme_color'      => $themeColor,
+        'background_color' => $backgroundColor,
+        'display'          => 'standalone',
+    ];
+
+    file_put_contents(
+        $outputPath,
+        json_encode($manifest, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) . PHP_EOL,
+    );
+}
+
+/** Write a browserconfig.xml referencing the Windows tile image. */
+function writeBrowserConfig(string $outputPath, string $backgroundColor): void
+{
+    $xml = '<?xml version="1.0" encoding="utf-8"?>' . "\n"
+         . '<browserconfig>' . "\n"
+         . '  <msapplication>' . "\n"
+         . '    <tile>' . "\n"
+         . '      <square150x150logo src="/mstile-150x150.png"/>' . "\n"
+         . '      <TileColor>' . $backgroundColor . '</TileColor>' . "\n"
+         . '    </tile>' . "\n"
+         . '  </msapplication>' . "\n"
+         . '</browserconfig>' . "\n";
+
+    file_put_contents($outputPath, $xml);
+}
+
+// ---------------------------------------------------------------------------
+// Head markup
+// ---------------------------------------------------------------------------
+
+/** Returns the HTML lines to paste into <head>. */
+function headMarkupLines(string $backgroundColor, string $themeColor): array
+{
+    return [
+        '<link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png">',
+        '<link rel="icon" type="image/png" sizes="32x32" href="/favicon-32x32.png">',
+        '<link rel="icon" type="image/png" sizes="16x16" href="/favicon-16x16.png">',
+        '<link rel="manifest" href="/site.webmanifest">',
+        '<meta name="msapplication-TileColor" content="' . $backgroundColor . '">',
+        '<meta name="msapplication-config" content="/browserconfig.xml">',
+        '<meta name="theme-color" content="' . $themeColor . '">',
+    ];
+}
+
+/** Print the <head> snippet with a styled header. */
+function printHeadMarkup(string $backgroundColor, string $themeColor): void
+{
+    $b = "\033[1m";
+    $r = "\033[0m";
+    $d = "\033[2m";
+
+    echo "{$b}Add to your <head>:{$r}" . PHP_EOL . PHP_EOL;
+    foreach (headMarkupLines($backgroundColor, $themeColor) as $line) {
+        echo "  {$d}{$line}{$r}" . PHP_EOL;
+    }
+    echo PHP_EOL;
+}
+
+// ---------------------------------------------------------------------------
+// Output file manifest
+// ---------------------------------------------------------------------------
+
+/** Returns filename => size (px) for all plain raster outputs. */
+function rasterTargets(): array
+{
+    return [
+        'favicon-16x16.png'          => 16,
+        'favicon-32x32.png'          => 32,
+        'apple-touch-icon.png'       => 180,
+        'android-chrome-192x192.png' => 192,
+        'android-chrome-512x512.png' => 512,
+        'mstile-150x150.png'         => 150,
+    ];
+}
+
+// ---------------------------------------------------------------------------
+// Utilities
+// ---------------------------------------------------------------------------
+
+function run(string $command): void
+{
+    exec($command . ' 2>&1', $output, $exitCode);
+
+    if ($exitCode !== 0) {
+        $detail = implode(PHP_EOL . '  ', $output);
+        fail("Command failed:" . PHP_EOL . PHP_EOL . "  {$command}" . PHP_EOL . PHP_EOL . "  {$detail}");
+    }
+}
+
+function ok(string $filename): void
+{
+    echo "  \033[32m\xe2\x9c\x93\033[0m {$filename}" . PHP_EOL;
+}
+
+function fail(string $message): never
+{
+    echo "\033[31mError:\033[0m {$message}" . PHP_EOL;
+    exit(1);
+}
+
+// ---------------------------------------------------------------------------
+// Help
+// ---------------------------------------------------------------------------
+
+function printHelp(): void
+{
+    $b  = "\033[1m";
+    $r  = "\033[0m";
+    $y  = "\033[33m";
+
+    echo <<<HELP
+{$b}Logophpile{$r} — Turn an emoji into a complete icon set
+
+{$b}Usage:{$r}
+  logophpile                   Launch interactive wizard
+  logophpile <emoji> [options]
+
+{$b}Options:{$r}
+  --output=<dir>       Output directory (default: ./public if it exists, else .)
+  --background=<color> Background colour, e.g. {$y}#ffffff{$r} (default: transparent)
+  --shape=<shape>      Icon shape: square, rounded, squircle, circle (default: square)
+  --set=<set>          Emoji set: twemoji, openmoji, noto (default: twemoji)
+  --padding=<percent>  Padding 0-40% on each side (default: 10)
+  --font=<path>        Use a local font file instead of a CDN set (offline mode)
+  --name=<name>        App name for site.webmanifest (default: App)
+  --markup             Print the <head> HTML snippet (standalone, no emoji needed)
+  --help               Show this help
+  --version            Show version
+
+{$b}Output files:{$r}
+  logo.svg                     Emoji set SVG (or <text> element in --font mode)
+  favicon.ico                  16x16, 32x32, 48x48 embedded
+  favicon-16x16.png
+  favicon-32x32.png
+  apple-touch-icon.png         180x180
+  android-chrome-192x192.png
+  android-chrome-512x512.png
+  mstile-150x150.png           Windows tile
+  site.webmanifest
+  browserconfig.xml
+
+{$b}Examples:{$r}
+  logophpile
+  logophpile 🦊
+  logophpile 🦊 --output=./public --name="My App"
+  logophpile 🌿 --background=#1a1a2e --padding=15
+  logophpile 👋🏽 --output=./icons
+  logophpile 🦊 --set=openmoji
+  logophpile 🦊 --font=/path/to/NotoColorEmoji.ttf   (offline)
+  logophpile --markup --background=#1a1a2e            (print <head> snippet only)
+
+{$b}Dependencies:{$r}
+  ImageMagick  {$y}brew install imagemagick{$r}  /  {$y}sudo apt install imagemagick{$r}
+  Internet     Required by default (fetches emoji SVG from jsDelivr CDN)
+  Offline use  Pass {$y}--font{$r} with a local colour emoji .ttf font
+
+HELP;
+}

@@ -1,0 +1,17 @@
+{
+    "name": "logophpile/logophpile",
+    "description": "Turn an emoji into a complete icon set for your app or website",
+    "type": "project",
+    "license": "MIT",
+    "keywords": ["emoji", "favicon", "icons", "cli"],
+    "require": {
+        "php": ">=8.5",
+        "laravel/prompts": "^0.3"
+    },
+    "bin": [
+        "bin/logophpile"
+    ],
+    "config": {
+        "optimize-autoloader": true
+    }
+}
