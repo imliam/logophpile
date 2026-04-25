@@ -230,10 +230,38 @@ function findImageMagick(): string
  */
 function resolveInteractiveConfig(): array
 {
-    $emoji = \Laravel\Prompts\text(
-        label: 'Which emoji would you like to use?',
-        required: 'Please enter an emoji.',
-    );
+    $emojiData = loadEmojiDataCached();
+
+    if ($emojiData !== []) {
+        $emoji = \Laravel\Prompts\search(
+            label: 'Search for an emoji',
+            placeholder: 'fire, smile, heart...',
+            options: function (string $query) use ($emojiData): array {
+                if (trim($query) === '') {
+                    return [];
+                }
+                $lower   = strtolower($query);
+                $results = [];
+                foreach ($emojiData as $char => $label) {
+                    if (str_contains(strtolower($label), $lower)) {
+                        $results[$char] = $label;
+                        if (count($results) >= 50) {
+                            break;
+                        }
+                    }
+                }
+                return $results;
+            },
+            scroll: 10,
+            hint: 'Type a name to search, then select',
+        );
+    } else {
+        $emoji = \Laravel\Prompts\text(
+            label: 'Which emoji would you like to use?',
+            placeholder: '🔥',
+            required: 'Please enter an emoji.',
+        );
+    }
 
     $set = \Laravel\Prompts\select(
         label: 'Emoji set',
@@ -310,6 +338,59 @@ function resolveInteractiveConfig(): array
 /**
  * Fetch an emoji SVG from the given set's CDN.
  */
+/**
+ * Fetch the Unicode fully-qualified emoji list and cache it as a PHP array.
+ * Cache lives at ~/.cache/logophpile/emoji.php.
+ * Returns [] on network failure (caller falls back to plain text input).
+ */
+function loadEmojiDataCached(): array
+{
+    $cacheDir  = rtrim($_SERVER['HOME'] ?? sys_get_temp_dir(), '/') . '/.cache/logophpile';
+    $cachePath = $cacheDir . '/emoji.php';
+
+    if (file_exists($cachePath)) {
+        return require $cachePath;
+    }
+
+    $data = \Laravel\Prompts\spin(
+        callback: function () use ($cacheDir, $cachePath): array {
+            $url = 'https://unicode.org/Public/emoji/latest/emoji-test.txt';
+            $ctx = stream_context_create([
+                'http' => [
+                    'timeout'    => 15,
+                    'user_agent' => 'Logophpile/' . APP_VERSION,
+                ],
+            ]);
+            $raw = @file_get_contents($url, false, $ctx);
+
+            if ($raw === false || $raw === '') {
+                return [];
+            }
+
+            $emojis = [];
+            foreach (explode("\n", $raw) as $line) {
+                // Match: <codepoints> ; fully-qualified # <emoji> E<ver> <name>
+                if (!preg_match('/; fully-qualified\s+#\s+(\S+)\s+E[\d.]+\s+(.+)$/u', $line, $m)) {
+                    continue;
+                }
+                $emojis[$m[1]] = $m[1] . '  ' . $m[2];
+            }
+
+            if ($emojis === []) {
+                return [];
+            }
+
+            @mkdir($cacheDir, 0755, true);
+            file_put_contents($cachePath, '<?php return ' . var_export($emojis, true) . ';' . PHP_EOL);
+
+            return $emojis;
+        },
+        message: 'Fetching emoji list...',
+    );
+
+    return $data;
+}
+
 function fetchEmojiSvg(string $emoji, string $set): string
 {
     $url = emojiSetUrl($emoji, $set);
