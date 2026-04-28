@@ -437,6 +437,14 @@ class GenerateCommand extends Command
 
     private function defaultOutputDir(): string
     {
-        return is_dir(getcwd() . '/public') ? './public' : '.';
+        $cwd = getcwd();
+
+        foreach (['public', 'dist', 'build', 'out', 'www', 'web'] as $dir) {
+            if (is_dir($cwd . '/' . $dir)) {
+                return './' . $dir;
+            }
+        }
+
+        return '.';
     }
 }
