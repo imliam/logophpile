@@ -66,48 +66,113 @@ class GenerateCommand extends Command
 
         if ($sourceType === 'emoji') {
             $emojiData = (new DataLoader())->load();
+            $fetcher   = new SvgFetcher();
+            $setLabels = [
+                'twemoji'  => 'Twemoji',
+                'openmoji' => 'OpenMoji',
+                'noto'     => 'Noto',
+            ];
 
-            if ($emojiData !== []) {
-                $emoji = Prompts\search(
-                    label: 'Search for an emoji',
-                    placeholder: 'fire, smile, heart...',
-                    options: function (string $query) use ($emojiData): array {
-                        if (trim($query) === '') {
-                            return [];
-                        }
-                        $lower   = strtolower($query);
-                        $results = [];
-                        foreach ($emojiData as $char => $label) {
-                            if (str_contains(strtolower($label), $lower)) {
-                                $results[$char] = $label;
-                                if (count($results) >= 50) {
-                                    break;
+            $emoji     = null;
+            $set       = null;
+            $available = false;
+
+            do {
+                if ($emoji === null) {
+                    if ($emojiData !== []) {
+                        $emoji = Prompts\search(
+                            label: 'Search for an emoji',
+                            placeholder: 'fire, smile, heart...',
+                            options: function (string $query) use ($emojiData): array {
+                                if (trim($query) === '') {
+                                    return [];
                                 }
-                            }
-                        }
-                        return $results;
-                    },
-                    scroll: 10,
-                    hint: 'Type a name to search, then select',
+                                $lower = strtolower($query);
+                                // Tier 0: name is exactly the query
+                                // Tier 1: name starts with query followed by a space (first word matches)
+                                // Tier 2: any word in the name exactly equals the query
+                                // Tier 3: name starts with query (prefix, e.g. "fireplace")
+                                // Tier 4: name contains query anywhere (e.g. "heart on fire")
+                                $tiers = [[], [], [], [], []];
+
+                                foreach ($emojiData as $char => $label) {
+                                    $name = strtolower(explode('  ', $label, 2)[1] ?? '');
+
+                                    if ($name === $lower) {
+                                        $tiers[0][$char] = $label;
+                                    } elseif (str_starts_with($name, $lower . ' ')) {
+                                        $tiers[1][$char] = $label;
+                                    } elseif (in_array($lower, explode(' ', $name), strict: true)) {
+                                        $tiers[2][$char] = $label;
+                                    } elseif (str_starts_with($name, $lower)) {
+                                        $tiers[3][$char] = $label;
+                                    } elseif (str_contains($name, $lower)) {
+                                        $tiers[4][$char] = $label;
+                                    }
+                                }
+
+                                $results = [];
+                                foreach ($tiers as $tier) {
+                                    foreach ($tier as $char => $label) {
+                                        $results[$char] = $label;
+                                        if (count($results) >= 50) {
+                                            return $results;
+                                        }
+                                    }
+                                }
+
+                                return $results;
+                            },
+                            scroll: 10,
+                            hint: 'Type a name to search, then select',
+                        );
+                    } else {
+                        $emoji = Prompts\text(
+                            label: 'Which emoji would you like to use?',
+                            placeholder: '🔥',
+                            required: 'Please enter an emoji.',
+                        );
+                    }
+                }
+
+                $set = Prompts\select(
+                    label: 'Emoji set',
+                    options: [
+                        'twemoji'  => 'Twemoji  - jdecked fork (recommended)',
+                        'openmoji' => 'OpenMoji - HfG Gmünd',
+                        'noto'     => 'Noto     - Google',
+                    ],
+                    default: 'twemoji',
                 );
-            } else {
-                $emoji = Prompts\text(
-                    label: 'Which emoji would you like to use?',
-                    placeholder: '🔥',
-                    required: 'Please enter an emoji.',
+
+                $available = Prompts\spin(
+                    callback: fn () => $fetcher->checkAvailability($emoji, $set),
+                    message: "Checking availability in {$setLabels[$set]}...",
                 );
-            }
+
+                if (!$available) {
+                    Prompts\warning("{$emoji} is not available in the {$setLabels[$set]} set.");
+                    $action = Prompts\select(
+                        label: 'What would you like to do?',
+                        options: [
+                            'set'      => 'Try a different emoji set',
+                            'emoji'    => 'Choose a different emoji',
+                            'continue' => 'Continue anyway',
+                        ],
+                    );
+
+                    if ($action === 'continue') {
+                        break;
+                    }
+
+                    if ($action === 'emoji') {
+                        $emoji = null;
+                    }
+                }
+            } while (!$available);
 
             $input->setArgument('emoji', $emoji);
-            $input->setOption('set', Prompts\select(
-                label: 'Emoji set',
-                options: [
-                    'twemoji'  => 'Twemoji  - jdecked fork (recommended)',
-                    'openmoji' => 'OpenMoji - HfG Gmünd',
-                    'noto'     => 'Noto     - Google',
-                ],
-                default: 'twemoji',
-            ));
+            $input->setOption('set', $set);
         } else {
             $logoText = Prompts\text(
                 label: 'Logo text',
@@ -127,16 +192,32 @@ class GenerateCommand extends Command
                         if (trim($query) === '') {
                             return array_slice($fonts, 0, 30, preserve_keys: true);
                         }
-                        $lower   = strtolower($query);
-                        $results = [];
+                        $lower = strtolower($query);
+                        // Tier 0: exact match, Tier 1: starts with query, Tier 2: contains query
+                        $tiers = [[], [], []];
+
                         foreach ($fonts as $name => $label) {
-                            if (str_contains(strtolower($name), $lower)) {
+                            $lowerName = strtolower($name);
+
+                            if ($lowerName === $lower) {
+                                $tiers[0][$name] = $label;
+                            } elseif (str_starts_with($lowerName, $lower)) {
+                                $tiers[1][$name] = $label;
+                            } elseif (str_contains($lowerName, $lower)) {
+                                $tiers[2][$name] = $label;
+                            }
+                        }
+
+                        $results = [];
+                        foreach ($tiers as $tier) {
+                            foreach ($tier as $name => $label) {
                                 $results[$name] = $label;
                                 if (count($results) >= 50) {
-                                    break;
+                                    return $results;
                                 }
                             }
                         }
+
                         return $results;
                     },
                     scroll: 10,

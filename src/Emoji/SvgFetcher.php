@@ -39,4 +39,33 @@ class SvgFetcher
 
         return $svg;
     }
+
+    /**
+     * Checks whether an emoji SVG exists in the given set via a lightweight HEAD request.
+     * Returns false on network failure as well as a genuine 404, so the caller
+     * should offer a "continue anyway" escape hatch.
+     */
+    public function checkAvailability(string $emoji, string $set): bool
+    {
+        $url = UrlBuilder::build($emoji, $set);
+
+        $ctx = stream_context_create([
+            'http' => [
+                'method'          => 'HEAD',
+                'timeout'         => 8,
+                'follow_location' => true,
+                'user_agent'      => 'Logophpile/1.0.0',
+                'ignore_errors'   => true,
+            ],
+        ]);
+
+        $headers = @get_headers($url, associative: false, context: $ctx);
+
+        if ($headers === false || $headers === []) {
+            return false;
+        }
+
+        // First element is e.g. "HTTP/1.1 200 OK" or "HTTP/2 404 Not Found"
+        return str_starts_with($headers[0], 'HTTP/') && str_contains($headers[0], ' 200 ');
+    }
 }
