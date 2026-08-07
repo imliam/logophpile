@@ -1,6 +1,6 @@
 # Logophpile
 
-Turn an emoji (or text initials) into a complete browser icon set - favicon, Apple touch icon, Android Chrome icons, Windows tile, webmanifest, and browserconfig - in one command.
+Turn an emoji, text initials, or an SVG file into a complete browser icon set - favicon, Apple touch icon, Android Chrome icons, Windows tile, webmanifest, and browserconfig - in one command.
 
 ## Requirements
 
@@ -39,6 +39,8 @@ logophpile 🌿 --background=#1a1a2e --padding=15
 logophpile 👋🏽 --set=openmoji
 logophpile 🦊 --font=/path/to/NotoColorEmoji.ttf   # offline, no CDN
 logophpile --text=SK --font=Arial                   # text/initials mode
+logophpile --svg=./logo.svg                         # use an existing SVG
+logophpile --svg=./logo.svg --shape=circle --background=#1a1a2e
 ```
 
 ## Options
@@ -52,6 +54,7 @@ logophpile --text=SK --font=Arial                   # text/initials mode
 | `--padding=<n>` | `10` | Padding on each side, 0–40% |
 | `--name=<name>` | `App` | App name written into `site.webmanifest` |
 | `--theme=<color>` | background color | `theme_color` in manifest and `<meta name="theme-color">` |
+| `--svg=<path>` | - | Use an existing SVG file as the logo |
 | `--text=<string>` | - | Render text instead of an emoji |
 | `--color=<color>` | `#000000` | Fill colour for `--text` mode |
 | `--font=<font>` | - | Font name or `.ttf`/`.otf` path - enables offline mode |

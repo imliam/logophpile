@@ -33,8 +33,9 @@ class GenerateCommand extends Command
     protected function configure(): void
     {
         $this
-            ->addArgument('emoji', InputArgument::OPTIONAL, 'Emoji to use as the logo')
+            ->addArgument('emoji', InputArgument::OPTIONAL, 'Emoji, or path to an SVG file, to use as the logo')
             ->addOption('text', null, InputOption::VALUE_REQUIRED, 'Render text instead of an emoji (e.g. initials)')
+            ->addOption('svg', null, InputOption::VALUE_REQUIRED, 'Path to an SVG file to use as the logo')
             ->addOption('color', null, InputOption::VALUE_REQUIRED, 'Text fill colour for --text mode', '#000000')
             ->addOption('output', null, InputOption::VALUE_REQUIRED, 'Output directory')
             ->addOption('background', null, InputOption::VALUE_REQUIRED, 'Icon background colour (default: none = transparent)')
@@ -48,8 +49,12 @@ class GenerateCommand extends Command
 
     protected function interact(InputInterface $input, OutputInterface $output): void
     {
-        // Skip wizard when the user already provided emoji or --text
-        if ($input->getArgument('emoji') !== null || $input->getOption('text') !== null) {
+        // Skip wizard when the user already provided emoji, --text, or --svg
+        if (
+            $input->getArgument('emoji') !== null
+            || $input->getOption('text') !== null
+            || $input->getOption('svg') !== null
+        ) {
             return;
         }
 
@@ -60,11 +65,19 @@ class GenerateCommand extends Command
             options: [
                 'emoji' => 'Emoji',
                 'text'  => 'Text  - initials, a word, or short phrase',
+                'svg'   => 'SVG   - an existing SVG file',
             ],
             default: 'emoji',
         );
 
-        if ($sourceType === 'emoji') {
+        if ($sourceType === 'svg') {
+            $input->setOption('svg', Prompts\text(
+                label: 'Path to the SVG file',
+                placeholder: './logo.svg',
+                required: 'Please enter a path to an SVG file.',
+                validate: fn (string $v) => is_file($v) ? null : "File not found: {$v}",
+            ));
+        } elseif ($sourceType === 'emoji') {
             $emojiData = (new DataLoader())->load();
             $fetcher   = new SvgFetcher();
             $setLabels = [
@@ -298,9 +311,22 @@ class GenerateCommand extends Command
         // ── Resolve source type ──────────────────────────────────────────────
         $emoji = $input->getArgument('emoji');
         $text  = $input->getOption('text');
+        $svg   = $input->getOption('svg');
         $font  = $input->getOption('font');
 
-        if ($text !== null) {
+        // Allow an SVG file to be passed positionally, e.g. `logophpile ./logo.svg`
+        if ($svg === null && $emoji !== null && $this->looksLikeSvgPath($emoji)) {
+            $svg   = $emoji;
+            $emoji = null;
+        }
+
+        if ($svg !== null) {
+            $sourceType = 'svg';
+            if (!is_file($svg)) {
+                $io->error("SVG file not found: {$svg}");
+                return Command::FAILURE;
+            }
+        } elseif ($text !== null) {
             $sourceType = 'text';
             if ($font === null) {
                 $io->error('--font is required in text mode. E.g. --font=Arial or --font=/path/to/font.ttf');
@@ -310,8 +336,9 @@ class GenerateCommand extends Command
             $sourceType = 'emoji';
         } else {
             $io->error(
-                'No emoji or text provided.' . PHP_EOL .
+                'No emoji, text, or SVG provided.' . PHP_EOL .
                 'Usage: logophpile <emoji> [options]' . PHP_EOL .
+                '       logophpile ./logo.svg [options]' . PHP_EOL .
                 '       logophpile --text=SK --font=Arial [options]' . PHP_EOL .
                 'Run without arguments to launch interactive mode.'
             );
@@ -364,7 +391,11 @@ class GenerateCommand extends Command
 
         $renderer = new Renderer($convert);
         $writer   = new FileWriter($outputDir);
-        $label    = $sourceType === 'text' ? $text : $emoji;
+        $label    = match ($sourceType) {
+            'text'  => $text,
+            'svg'   => basename($svg),
+            default => $emoji,
+        };
 
         $io->writeln("<options=bold>Logophpile</> - generating icons for {$label}");
         $io->newLine();
@@ -372,7 +403,14 @@ class GenerateCommand extends Command
         $masterPng = tempnam(sys_get_temp_dir(), 'logophpile_') . '.png';
 
         try {
-            if ($sourceType === 'text') {
+            if ($sourceType === 'svg') {
+                // Copy the source SVG in as logo.svg, then rasterize from it.
+                $destSvg = "{$outputDir}/logo.svg";
+                if (realpath($svg) !== realpath($destSvg) && !@copy($svg, $destSvg)) {
+                    throw new \RuntimeException("Cannot copy SVG to {$destSvg}");
+                }
+                $renderer->renderMasterFromSvg($destSvg, $masterPng, $iconBackground, $padding);
+            } elseif ($sourceType === 'text') {
                 $renderer->renderMasterFromText($text, $font, $color, $masterPng, $iconBackground, $padding);
                 $writer->writeSvgFromText($text, $font, $color);
             } elseif ($font !== null) {
@@ -433,6 +471,14 @@ class GenerateCommand extends Command
     private function ok(SymfonyStyle $io, string $filename): void
     {
         $io->writeln("  <fg=green>✓</> {$filename}");
+    }
+
+    /**
+     * Whether a positional argument looks like an SVG file path rather than an emoji.
+     */
+    private function looksLikeSvgPath(string $value): bool
+    {
+        return strtolower(pathinfo($value, PATHINFO_EXTENSION)) === 'svg';
     }
 
     private function defaultOutputDir(): string
